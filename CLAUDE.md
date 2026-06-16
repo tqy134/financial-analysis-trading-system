@@ -3,7 +3,7 @@
 All investment analysis, stock/ETF buy-sell recommendations, and trading-strategy discussions in this project must follow the trading system defined in:
 
 - `TRADING_SYSTEM.md`
-- `股票分析策略框架.md`
+- `市场参与者角色档案/`
 
 **Hard filters for A-share stock selection (must apply before any other screen):**
 - Price: only stocks trading below **60 CNY**

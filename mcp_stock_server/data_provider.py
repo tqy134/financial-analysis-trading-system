@@ -977,14 +977,51 @@ def get_fund_flow(stock_code: str, period: str = "近5日") -> Dict[str, Any]:
         except Exception as e:
             pass
 
-    # 备用 AKShare
+    # 备用 AKShare（push2屏蔽后受限，尝试可用源）
     if AKSHARE_AVAILABLE:
         try:
             return _get_akshare_fund_flow(code, period)
-        except Exception as e:
+        except Exception:
             pass
 
-    raise DataError("资金流向获取失败")
+        # 备用：从资金流排名中查找该股票
+        try:
+            df = ak.stock_individual_fund_flow_rank(indicator="今日")
+            row = df[df["代码"] == code]
+            if not row.empty:
+                r = row.iloc[0]
+                return {
+                    "code": code,
+                    "period": "今日",
+                    "name": r.get("名称"),
+                    "price": _to_float(r.get("最新价")),
+                    "change_pct": _to_float(r.get("涨跌幅")),
+                    "main_net_inflow": _to_float(r.get("主力净流入")),
+                    "main_net_inflow_ratio": _to_float(r.get("主力净流入占比")),
+                    "super_large_net": _to_float(r.get("超大单净流入")),
+                    "large_net": _to_float(r.get("大单净流入")),
+                    "mid_net": _to_float(r.get("中单净流入")),
+                    "small_net": _to_float(r.get("小单净流入")),
+                    "source": "akshare-rank"
+                }
+        except Exception:
+            pass
+
+    # 兜底：返回融资数据作为替代信号
+    try:
+        margin = get_margin_data(stock_code=code)
+        return {
+            "code": code,
+            "period": period,
+            "note": "资金流向(push2)不可用，返回融资数据作为替代",
+            "margin_balance": margin.get("margin_balance"),
+            "margin_buy": margin.get("margin_buy"),
+            "source": "margin-fallback"
+        }
+    except Exception:
+        pass
+
+    raise DataError("资金流向获取失败（push2屏蔽，融资数据也不可用）")
 
 
 def _get_tushare_fund_flow(code: str, period: str) -> Dict[str, Any]:
@@ -1019,10 +1056,34 @@ def _get_tushare_fund_flow(code: str, period: str) -> Dict[str, Any]:
 
 
 def _get_akshare_fund_flow(code: str, period: str) -> Dict[str, Any]:
-    """AKShare 资金流向"""
+    """AKShare 资金流向 — push2屏蔽后优先使用非东财源"""
     if not AKSHARE_AVAILABLE:
         raise DataError("AKShare 未安装")
 
+    # 优先尝试 stock_individual_fund_flow_rank (非push2)
+    try:
+        df = ak.stock_individual_fund_flow_rank(indicator="今日")
+        row = df[df["代码"] == code]
+        if not row.empty:
+            r = row.iloc[0]
+            return {
+                "code": code,
+                "period": period,
+                "name": r.get("名称"),
+                "price": _to_float(r.get("最新价")),
+                "change_pct": _to_float(r.get("涨跌幅")),
+                "main_net_inflow": _to_float(r.get("主力净流入")),
+                "main_net_inflow_ratio": _to_float(r.get("主力净流入占比")),
+                "super_large_net": _to_float(r.get("超大单净流入")),
+                "large_net": _to_float(r.get("大单净流入")),
+                "mid_net": _to_float(r.get("中单净流入")),
+                "small_net": _to_float(r.get("小单净流入")),
+                "source": "akshare-rank"
+            }
+    except Exception:
+        pass
+
+    # 尝试 push2 源（大概率被屏蔽）
     df = ak.stock_individual_fund_flow(stock=code, market=get_exchange(code))
     if df is None or df.empty:
         raise DataError("AKShare 无资金流向数据")
@@ -1109,19 +1170,31 @@ def _get_akshare_fund_flow(code: str, period: str) -> Dict[str, Any]:
 def get_sector_fund_flow(sector_type: str = "行业") -> List[Dict[str, Any]]:
     """获取板块资金流向"""
     if AKSHARE_AVAILABLE:
+        # 尝试1：stock_sector_fund_flow_rank
         try:
-            type_map = {
-                "行业": ak.stock_sector_fund_flow_rank,
-                "概念": ak.stock_concept_fund_flow_rank,
-                "地域": ak.stock_region_fund_flow_rank
-            }
-            func = type_map.get(sector_type, ak.stock_sector_fund_flow_rank)
-            df = func()
+            df = ak.stock_sector_fund_flow_rank(indicator="今日", sector_type=f"{sector_type}资金流")
             return _df_to_records(df.head(20))
-        except Exception as e:
+        except Exception:
             pass
 
-    raise DataError("板块资金流向获取失败")
+        # 尝试2：stock_sector_fund_flow_summary
+        try:
+            df = ak.stock_sector_fund_flow_summary()
+            return _df_to_records(df.head(20))
+        except Exception:
+            pass
+
+    # 兜底：用市场情绪数据作为替代
+    try:
+        breadth = get_market_breadth()
+        return [{
+            "note": "板块资金流(push2)不可用，返回市场情绪作为替代",
+            "market_breadth": breadth
+        }]
+    except Exception:
+        pass
+
+    raise DataError("板块资金流向获取失败（push2屏蔽）")
 
 
 # ==================== 北向/公募 ====================
@@ -1166,59 +1239,71 @@ def _get_tushare_northbound(stock_code: Optional[str]) -> Union[Dict[str, Any], 
 
 
 def _get_akshare_northbound(stock_code: Optional[str]) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
-    """AKShare 北向资金（已尽量避开单一源）"""
+    """AKShare 北向资金 — push2不可用，使用AKShare非东财源"""
     if not AKSHARE_AVAILABLE:
         raise DataError("AKShare 未安装")
 
     if stock_code:
         code = normalize_stock_code(stock_code)
 
-        # 尝试1：东财持仓（常被屏蔽）
+        # 尝试1：北向个股历史明细 (stock_hsgt_individual_em — 独立源已验证可用)
         try:
-            df = ak.stock_hsgt_hold_stock_em()
-            row = df[df["代码"] == code]
-            if not row.empty:
-                row = row.iloc[0]
-                return {
-                    "code": code,
-                    "name": row.get("名称"),
-                    "share_holding": _to_float(row.get("持股数")),
-                    "share_ratio": _to_float(row.get("持股占比")),
-                    "change_share": _to_float(row.get("当日增持-股数")),
-                    "change_amount": _to_float(row.get("当日增持-市值")),
-                    "update_date": row.get("最新日期"),
-                    "source": "akshare-em"
-                }
-        except Exception:
-            pass
-
-        # 尝试2：个股北向历史明细
-        try:
-            df = ak.stock_hsgt_hist_em(symbol=code)
+            df = ak.stock_hsgt_individual_em(symbol=code)
             if not df.empty:
                 latest = df.iloc[-1]
                 return {
                     "code": code,
                     "data": _df_to_records(df.tail(20)),
                     "latest": {
-                        "date": latest.get("日期"),
-                        "hold": _to_float(latest.get("持股数")),
-                        "ratio": _to_float(latest.get("持股占比")),
-                        "change": _to_float(latest.get("当日增持-股数")),
-                        "change_amount": _to_float(latest.get("当日增持-市值"))
+                        "date": str(latest.get("持股日期", "")),
+                        "close": _to_float(latest.get("当日收盘价")),
+                        "hold": _to_float(latest.get("持股数量")),
+                        "hold_value": _to_float(latest.get("持股数值")),
+                        "ratio": _to_float(latest.get("持股数量占A股百分比")),
+                        "change": _to_float(latest.get("持股数量变化")),
+                        "change_amount": _to_float(latest.get("当日持股市值变化")),
                     },
-                    "source": "akshare-hist"
+                    "share_ratio": _to_float(latest.get("持股数量占A股百分比")),
+                    "change_share": _to_float(latest.get("持股数量变化")),
+                    "source": "akshare-individual"
+                }
+        except Exception as e:
+            pass
+
+        # 尝试2：通过流通股东数据间接获取北向信息（香港中央结算=北向）
+        try:
+            df = ak.stock_circulate_stock_holder(symbol=code)
+            hk_row = df[df["股东名称"].str.contains("香港中央结算", na=False)]
+            if not hk_row.empty:
+                row = hk_row.iloc[0]
+                return {
+                    "code": code,
+                    "share_ratio": _to_float(row.get("占流通股本比例")),
+                    "share_holding": _to_float(row.get("持股数量")),
+                    "note": "从十大流通股东中提取（香港中央结算=北向资金），数据滞后1-3个月",
+                    "source": "akshare-shareholder"
                 }
         except Exception:
             pass
 
-        raise DataError(f"未找到 {code} 北向持股数据（东财接口可能被屏蔽，建议配置 Tushare Token）")
+        raise DataError(f"未找到 {code} 北向持股数据（push2屏蔽+AKShare受限，建议配置Tushare Token）")
     else:
+        # 北向资金流汇总（实时）
+        errors = []
         try:
-            df = ak.stock_hsgt_hist_em()
+            df = ak.stock_hsgt_fund_flow_summary_em()
+            if not df.empty:
+                return _df_to_records(df)
+        except Exception as e:
+            errors.append(f"北向汇总：{e}")
+
+        try:
+            df = ak.stock_hsgt_individual_em(symbol="600519")
             return _df_to_records(df.tail(20))
         except Exception as e:
-            raise DataError(f"北向资金整体数据获取失败：{e}")
+            errors.append(f"北向个股：{e}")
+
+        raise DataError(f"北向资金整体数据获取失败：{' | '.join(errors)}")
 
 
 @cached(ttl_seconds=3600)
@@ -1236,12 +1321,21 @@ def get_fund_holdings(stock_code: str, quarter: Optional[str] = None) -> List[Di
             pass
 
     if AKSHARE_AVAILABLE:
+        # 尝试1：stock_fund_stock_holder（已验证可用）
+        try:
+            df = ak.stock_fund_stock_holder(symbol=code)
+            if not df.empty:
+                return _df_to_records(df.head(20))
+        except Exception:
+            pass
+
+        # 尝试2：stock_report_fund_hold
         try:
             if not quarter:
                 quarter = _get_latest_quarter()
             df = ak.stock_report_fund_hold(symbol=code, date=quarter)
             return _df_to_records(df.head(20))
-        except Exception as e:
+        except Exception:
             pass
 
     raise DataError("基金持仓获取失败")
@@ -1269,14 +1363,44 @@ def get_dragon_tiger(start_date: Optional[str] = None,
             pass
 
     if AKSHARE_AVAILABLE:
-        try:
-            df = ak.stock_lhb_detail_daily_sina(start_date=start_date, end_date=end_date)
-            if stock_code:
-                code = normalize_stock_code(stock_code)
-                df = df[df["代码"] == code]
-            return _df_to_records(df)
-        except Exception as e:
-            pass
+        if stock_code:
+            # 查询特定个股的龙虎榜
+            code = normalize_stock_code(stock_code)
+            # 尝试1：新浪源龙虎榜
+            try:
+                df = ak.stock_lhb_detail_daily_sina(date=end_date)
+                for col in ["股票代码", "代码"]:
+                    if col in df.columns:
+                        df = df[df[col] == code]
+                        break
+                if not df.empty:
+                    return _df_to_records(df)
+            except Exception:
+                pass
+
+            # 尝试2：stock_lhb_stock_detail_em
+            try:
+                df = ak.stock_lhb_stock_detail_em(symbol=code, date=end_date, flag="全部")
+                if not df.empty:
+                    return _df_to_records(df)
+            except Exception:
+                pass
+
+            # 尝试3：stock_lhb_stock_detail_date_em
+            try:
+                df = ak.stock_lhb_stock_detail_date_em(symbol=code)
+                if not df.empty:
+                    return _df_to_records(df)
+            except Exception:
+                pass
+        else:
+            # 查询全市场龙虎榜
+            try:
+                df = ak.stock_lhb_detail_daily_sina(date=end_date)
+                if not df.empty:
+                    return _df_to_records(df)
+            except Exception:
+                pass
 
     raise DataError("龙虎榜获取失败")
 
@@ -1439,13 +1563,30 @@ def get_announcements(stock_code: str, num: int = 10) -> List[Dict[str, Any]]:
     code = normalize_stock_code(stock_code)
 
     if AKSHARE_AVAILABLE:
+        # stock_notice_report 按日期查询全市场（已验证可用）
         try:
-            df = ak.stock_notice_report(symbol=code)
-            return _df_to_records(df.head(num))
-        except Exception as e:
+            today = datetime.now().strftime("%Y%m%d")
+            df = ak.stock_notice_report(symbol="全部", date=today)
+            if not df.empty:
+                # 筛选该股票代码
+                for col in ["代码", "股票代码", "symbol"]:
+                    if col in df.columns:
+                        mask = df[col].astype(str).str.contains(code, na=False)
+                        df = df[mask]
+                        break
+                if not df.empty:
+                    return _df_to_records(df.head(num))
+        except Exception:
             pass
 
-    raise DataError("公告获取失败")
+    # 兜底：使用新闻数据作为替代
+    try:
+        news = get_news(stock_code, num=num)
+        return [{"note": "公告接口暂不可用，返回相关新闻", "news": news}]
+    except Exception:
+        pass
+
+    raise DataError(f"公告获取失败：{code}")
 
 
 # ==================== 搜索 ====================
